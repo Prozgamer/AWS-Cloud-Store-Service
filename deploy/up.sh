@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Завантажуємо локальні змінні та секрети з secret.env (якщо файл існує)
+# Завантажуємо локальні змінні та секрети з secret.env
 if [[ -f "secret.env" ]]; then
   set -a
   source "secret.env"
@@ -122,7 +122,6 @@ DB_HOST=$(aws rds describe-db-instances \
   --query "DBInstances[0].Endpoint.Address" --output text)
 
 # Створюємо окремі бази даних для кожного сервісу (shop, warehouse, bank)
-# через тимчасовий EC2 у тій самій VPC/SG_RDS, якщо RDS не доступний напряму з локального ПК
 ensure_service_databases() {
   local helper_ud_file
   helper_ud_file=$(mktemp)
@@ -287,7 +286,7 @@ aws ec2 wait instance-running --region "$REGION" --instance-ids "$SHOP_ID"
 SHOP_PUBLIC_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$SHOP_ID" \
   --query "Reservations[0].Instances[0].PublicIpAddress" --output text)
 
-# Зберігаємо стан створених ресурсів у файл (додати до .gitignore!)
+# Зберігаємо стан створених ресурсів у файл
 cat <<STATE > .deploy_state.env
 REGION=${REGION}
 PROJECT_TAG=${PROJECT_TAG}
