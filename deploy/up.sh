@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Завантажуємо локальні змінні та секрети з secret.env (якщо файл існує)
+if [[ -f "secret.env" ]]; then
+  set -a
+  source "secret.env"
+  set +a
+elif [[ -f "../secret.env" ]]; then
+  set -a
+  source "../secret.env"
+  set +a
+fi
+
+REGION="us-east-1"
+PROJECT_TAG="lab6-store"
+DB_NAME_PREFIX="${DB_PREFIX:-lab6db}"
+DB_USER="${DB_USER:-appuser}"
+: "${DB_PASSWORD:?Потрібно задати DB_PASSWORD у secret.env або середовищі}"
+: "${REPO_URL:?Потрібно задати REPO_URL (посилання на git-репозиторій)}"
+REPO_BRANCH="${REPO_BRANCH:-main}"
+
+# Унікальне ім'я бакета S3 у межах us-east-1
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+S3_BUCKET="${S3_BUCKET:-${PROJECT_TAG}-receipts-${ACCOUNT_ID}}"
+
+# Визначаємо поточний зовнішній IP для обмеження SSH (порт 22)
+MY_IP=$(curl -s https://checkip.amazonaws.com)
+: "${MY_IP:?Не вдалося визначити поточний зовнішній IP}"
+
+# Отримуємо default VPC та список підмереж
+VPC_ID=$(aws ec2 describe-vpcs \
+  --region "$REGION" \
+  --filters "Name=is-default,Values=true" \
+  --query "Vpcs[0].VpcId" --output text)
+
+SUBNET_IDS=($(aws ec2 describe-subnets \
+  --region "$REGION" \
+  --filters "Name=vpc-id,Values=$VPC_ID" \
+  --query "Subnets[*].SubnetId" --output text))
+
+# 1. Створюємо Security Groups згідно з архітектурою
+SG_SHOP=$(aws ec2 create-security-group \
+  --region "$REGION" \
+  --group-name "${PROJECT_TAG}-shop-sg" \
+  --description "Shop public port 8080 and SSH" \
+  --vpc-id "$VPC_ID" \
+  --query "GroupId" --output text)
+
+SG_WORKERS=$(aws ec2 create-security-group \
+  --region "$REGION" \
+  --group-name "${PROJECT_TAG}-workers-sg" \
+  --description "Warehouse 8081 and Bank 8082 from Shop SG only" \
+  --vpc-id "$VPC_ID" \
+  --query "GroupId" --output text)
+
+SG_RDS=$(aws ec2 create-security-group \
+  --region "$REGION" \
+  --group-name "${PROJECT_TAG}-rds-sg" \
+  --description "RDS access only from services SGs" \
+  --vpc-id "$VPC_ID" \
+  --query "GroupId" --output text)
+
+# SSH (22) лише з поточної IP-адреси
+aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_SHOP" \
+  --protocol tcp --port 22 --cidr "${MY_IP}/32" >/dev/null
+aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_WORKERS" \
+  --protocol tcp --port 22 --cidr "${MY_IP}/32" >/dev/null
+
+# Магазин (8080) доступний з інтернету
+aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_SHOP" \
+  --protocol tcp --port 8080 --cidr "0.0.0.0/0" >/dev/null
+
+# Склад (8081) та Банк (8082) — лише з Security Group Магазину
+aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_WORKERS" \
+  --protocol tcp --port 8081 --source-group "$SG_SHOP" >/dev/null
+aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_WORKERS" \
+  --protocol tcp --port 8082 --source-group "$SG_SHOP" >/dev/null
+
+# RDS (PostgreSQL 5432) — лише з Security Groups сервісів
+aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_RDS" \
+  --protocol tcp --port 5432 --source-group "$SG_SHOP" >/dev/null
+aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_RDS" \
+  --protocol tcp --port 5432 --source-group "$SG_WORKERS" >/dev/null
+
+# 2. Створюємо бакет S3 для чеків (receipts/<order_id>.json)
+aws s3api create-bucket \
+  --region "$REGION" \
+  --bucket "$S3_BUCKET" >/dev/null
+
+# 3. Створюємо екземпляр RDS PostgreSQL (Single-AZ, без Multi-AZ)
+DB_INSTANCE_ID="${PROJECT_TAG}-db"
+aws rds create-db-instance \
+  --region "$REGION" \
+  --db-instance-identifier "$DB_INSTANCE_ID" \
+  --db-instance-class db.t3.micro \
+  --engine postgres \
+  --master-username "$DB_USER" \
+  --master-user-password "$DB_PASSWORD" \
+  --db-name "$DB_NAME_PREFIX" \
+  --allocated-storage 20 \
+  --no-multi-az \
+  --vpc-security-group-ids "$SG_RDS" \
+  --publicly-accessible false >/dev/null
+
+echo "Очікуємо готовності RDS ($DB_INSTANCE_ID)..."
+aws rds wait db-instance-available \
+  --region "$REGION" \
+  --db-instance-identifier "$DB_INSTANCE_ID"
+
+DB_HOST=$(aws rds describe-db-instances \
+  --region "$REGION" \
+  --db-instance-identifier "$DB_INSTANCE_ID" \
+  --query "DBInstances[0].Endpoint.Address" --output text)
+
+# Отримуємо актуальний AMI Amazon Linux 2023 для us-east-1
+AMI_ID=$(aws ec2 describe-images \
+  --region "$REGION" \
+  --owners amazon \
+  --filters "Name=name,Values=al2023-ami-2023*-x86_64" "Name=state,Values=available" \
+  --query "sort_by(Images, &CreationDate)[-1].ImageId" --output text)
+
+# Функція запуску одного сервісу на EC2 (t3.micro) з user data та LabInstanceProfile
+launch_service_ec2() {
+  local svc_name="$1"
+  local svc_port="$2"
+  local sg_id="$3"
+  local extra_env="$4"
+
+  local user_data
+  user_data=$(cat <<EOF
+#!/bin/bash
+set -euxo pipefail
+
+# Оновлюємо пакети та ставимо Python 3, pip і git на Amazon Linux 2023
+dnf update -y
+dnf install -y python3 python3-pip git
+
+git clone --branch "$REPO_BRANCH" "$REPO_URL" /opt/app
+cd /opt/app
+
+python3 -m venv /opt/app/venv
+/opt/app/venv/bin/pip install --upgrade pip
+/opt/app/venv/bin/pip install -r /opt/app/services/${svc_name}/requirements.txt
+
+# Записуємо змінні середовища у файл для systemd
+cat <<ENVFILE > /etc/service.env
+PORT=${svc_port}
+DB_HOST=${DB_HOST}
+DB_PORT=5432
+DB_USER=${DB_USER}
+DB_PASSWORD=${DB_PASSWORD}
+S3_BUCKET=${S3_BUCKET}
+AWS_REGION=${REGION}
+${extra_env}
+ENVFILE
+
+# Копіюємо та запускаємо службу systemd з Restart=always
+cp /opt/app/deploy/systemd/${svc_name}.service /etc/systemd/system/${svc_name}.service
+systemctl daemon-reload
+systemctl enable --now ${svc_name}.service
+EOF
+)
+
+  aws ec2 run-instances \
+    --region "$REGION" \
+    --image-id "$AMI_ID" \
+    --instance-type t3.micro \
+    --iam-instance-profile Name=LabInstanceProfile \
+    --security-group-ids "$sg_id" \
+    --subnet-id "${SUBNET_IDS[0]}" \
+    --user-data "$user_data" \
+    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${PROJECT_TAG}-${svc_name}},{Key=Project,Value=${PROJECT_TAG}}]" \
+    --query "Instances[0].InstanceId" --output text
+}
+
+# Спочатку піднімаємо Склад (8081) і Банк (8082), щоб отримати їхні приватні IP
+WAREHOUSE_ID=$(launch_service_ec2 "warehouse" "8081" "$SG_WORKERS" "DB_NAME=warehouse")
+BANK_ID=$(launch_service_ec2 "bank" "8082" "$SG_WORKERS" "DB_NAME=bank")
+
+aws ec2 wait instance-running --region "$REGION" --instance-ids "$WAREHOUSE_ID" "$BANK_ID"
+
+WAREHOUSE_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$WAREHOUSE_ID" \
+  --query "Reservations[0].Instances[0].PrivateIpAddress" --output text)
+BANK_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$BANK_ID" \
+  --query "Reservations[0].Instances[0].PrivateIpAddress" --output text)
+
+# Піднімаємо Магазин (8080) з адресами Складу та Банку
+SHOP_ID=$(launch_service_ec2 "shop" "8080" "$SG_SHOP" "DB_NAME=shop
+WAREHOUSE_URL=http://${WAREHOUSE_IP}:8081
+BANK_URL=http://${BANK_IP}:8082")
+
+aws ec2 wait instance-running --region "$REGION" --instance-ids "$SHOP_ID"
+
+SHOP_PUBLIC_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$SHOP_ID" \
+  --query "Reservations[0].Instances[0].PublicIpAddress" --output text)
+
+# Зберігаємо стан створених ресурсів у файл (додати до .gitignore!)
+cat <<STATE > .deploy_state.env
+REGION=${REGION}
+PROJECT_TAG=${PROJECT_TAG}
+VPC_ID=${VPC_ID}
+SG_SHOP=${SG_SHOP}
+SG_WORKERS=${SG_WORKERS}
+SG_RDS=${SG_RDS}
+S3_BUCKET=${S3_BUCKET}
+DB_INSTANCE_ID=${DB_INSTANCE_ID}
+DB_HOST=${DB_HOST}
+SHOP_ID=${SHOP_ID}
+WAREHOUSE_ID=${WAREHOUSE_ID}
+BANK_ID=${BANK_ID}
+SHOP_PUBLIC_IP=${SHOP_PUBLIC_IP}
+WAREHOUSE_IP=${WAREHOUSE_IP}
+BANK_IP=${BANK_IP}
+STATE
+
+echo "Готово!"
+echo "Shop URL: http://${SHOP_PUBLIC_IP}:8080"
