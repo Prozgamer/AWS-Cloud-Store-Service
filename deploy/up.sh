@@ -138,8 +138,7 @@ ensure_service_databases() {
   cat <<EOF > "$helper_ud_file"
 #!/bin/bash
 set -euxo pipefail
-dnf install -y postgresql16 python3-pip
-pip3 install --break-system-packages psycopg2-binary
+dnf install -y postgresql16 python3 python3-pip
 EOF
 
   local helper_id
@@ -155,26 +154,46 @@ EOF
     --query "Instances[0].InstanceId" --output text)
 
   aws ec2 wait instance-running --region "$REGION" --instance-ids "$helper_id"
-  sleep 10
 
-  local cmd_id
-  cmd_id=$(aws ssm send-command \
-    --region "$REGION" \
-    --instance-ids "$helper_id" \
-    --document-name "AWS-RunShellScript" \
-    --parameters "commands=[
-      \"TARGET_DB_HOST='${DB_HOST}' TARGET_ADMIN_DB='${DB_ADMIN_NAME}' TARGET_DB_USER='${DB_USER}' TARGET_DB_PASSWORD='${DB_PASSWORD}' python3 -c \\\"import os, psycopg2; from psycopg2 import sql; from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT; conn=psycopg2.connect(host=os.environ['TARGET_DB_HOST'], port=5432, dbname=os.environ['TARGET_ADMIN_DB'], user=os.environ['TARGET_DB_USER'], password=os.environ['TARGET_DB_PASSWORD']); conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT); cur=conn.cursor(); [ (cur.execute('SELECT 1 FROM pg_database WHERE datname=%s', (d,)), cur.fetchone() or cur.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(d)))) for d in ('shop','warehouse','bank') ]; cur.close(); conn.close(); print('DATABASES_READY')\\\"\"
-    ]" \
-    --query "Command.CommandId" --output text || true)
-
-  if [[ -n "${cmd_id:-}" ]]; then
-    sleep 5
-    aws ssm get-command-invocation \
+  local ssm_ready=0
+  for _ in $(seq 1 24); do
+    if aws ssm describe-instance-information \
       --region "$REGION" \
-      --command-id "$cmd_id" \
-      --instance-id "$helper_id" \
-      --query "[Status, StandardOutputContent, StandardErrorContent]" \
-      --output text || true
+      --filters "Key=InstanceIds,Values=$helper_id" \
+      --query "InstanceInformationList[0].PingStatus" --output text 2>/dev/null | grep -q "Online"; then
+      ssm_ready=1
+      break
+    fi
+    sleep 5
+  done
+
+  if [[ "$ssm_ready" -eq 1 ]]; then
+    local cmd_id
+    cmd_id=$(aws ssm send-command \
+      --region "$REGION" \
+      --instance-ids "$helper_id" \
+      --document-name "AWS-RunShellScript" \
+      --parameters "commands=[
+        \"dnf install -y postgresql16 python3 python3-pip >/dev/null 2>&1 || true\",
+        \"python3 -m pip install --break-system-packages psycopg2-binary >/dev/null\",
+        \"TARGET_DB_HOST='${DB_HOST}' TARGET_ADMIN_DB='${DB_ADMIN_NAME}' TARGET_DB_USER='${DB_USER}' TARGET_DB_PASSWORD='${DB_PASSWORD}' python3 -c \\\"import os, psycopg2; from psycopg2 import sql; from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT; conn=psycopg2.connect(host=os.environ['TARGET_DB_HOST'], port=5432, dbname=os.environ['TARGET_ADMIN_DB'], user=os.environ['TARGET_DB_USER'], password=os.environ['TARGET_DB_PASSWORD']); conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT); cur=conn.cursor(); [ (cur.execute('SELECT 1 FROM pg_database WHERE datname=%s', (d,)), cur.fetchone() or cur.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(d)))) for d in ('shop','warehouse','bank') ]; cur.close(); conn.close(); print('DATABASES_READY')\\\"\"
+      ]" \
+      --query "Command.CommandId" --output text || true)
+
+    if [[ -n "${cmd_id:-}" ]]; then
+      aws ssm wait command-executed \
+        --region "$REGION" \
+        --command-id "$cmd_id" \
+        --instance-id "$helper_id" || true
+      aws ssm get-command-invocation \
+        --region "$REGION" \
+        --command-id "$cmd_id" \
+        --instance-id "$helper_id" \
+        --query "[Status, StandardOutputContent, StandardErrorContent]" \
+        --output text || true
+    fi
+  else
+    echo "Увага: helper EC2 не перейшов у статус Online у SSM."
   fi
 
   aws ec2 terminate-instances --region "$REGION" --instance-ids "$helper_id" >/dev/null
