@@ -138,8 +138,10 @@ ensure_service_databases() {
   cat <<EOF > "$helper_ud_file"
 #!/bin/bash
 set -euxo pipefail
-dnf install -y postgresql16 python3 python3-pip
+dnf install -y postgresql16 python3-psycopg2
 EOF
+local ud_b64
+ud_b64=$(base64 -w0 "$helper_ud_file" 2>/dev/null || base64 "$helper_ud_file" | tr -d '\r\n')
 
   local helper_id
   helper_id=$(aws ec2 run-instances \
@@ -149,7 +151,7 @@ EOF
     --iam-instance-profile Name=LabInstanceProfile \
     --security-group-ids "$SG_RDS" \
     --subnet-id "${SUBNET_IDS[0]}" \
-    --user-data "file://${helper_ud_win_path}" \
+    --user-data "$ud_b64" \
     --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${PROJECT_TAG}-db-init},{Key=Project,Value=${PROJECT_TAG}}]" \
     --query "Instances[0].InstanceId" --output text)
 
@@ -175,7 +177,6 @@ EOF
       --document-name "AWS-RunShellScript" \
       --parameters "commands=[
         \"dnf install -y postgresql16 python3 python3-pip >/dev/null 2>&1 || true\",
-        \"python3 -m pip install --break-system-packages psycopg2-binary >/dev/null\",
         \"TARGET_DB_HOST='${DB_HOST}' TARGET_ADMIN_DB='${DB_ADMIN_NAME}' TARGET_DB_USER='${DB_USER}' TARGET_DB_PASSWORD='${DB_PASSWORD}' python3 -c \\\"import os, psycopg2; from psycopg2 import sql; from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT; conn=psycopg2.connect(host=os.environ['TARGET_DB_HOST'], port=5432, dbname=os.environ['TARGET_ADMIN_DB'], user=os.environ['TARGET_DB_USER'], password=os.environ['TARGET_DB_PASSWORD']); conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT); cur=conn.cursor(); [ (cur.execute('SELECT 1 FROM pg_database WHERE datname=%s', (d,)), cur.fetchone() or cur.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(d)))) for d in ('shop','warehouse','bank') ]; cur.close(); conn.close(); print('DATABASES_READY')\\\"\"
       ]" \
       --query "Command.CommandId" --output text || true)
@@ -247,7 +248,8 @@ cp /opt/app/deploy/systemd/${svc_name}.service /etc/systemd/system/${svc_name}.s
 systemctl daemon-reload
 systemctl enable --now ${svc_name}.service
 EOF
-
+  local ud_b64
+  ud_b64=$(base64 -w0 "$ud_file" 2>/dev/null || base64 "$ud_file" | tr -d '\r\n')
   aws ec2 run-instances \
     --region "$REGION" \
     --image-id "$AMI_ID" \
@@ -255,7 +257,7 @@ EOF
     --iam-instance-profile Name=LabInstanceProfile \
     --security-group-ids "$sg_id" \
     --subnet-id "${SUBNET_IDS[0]}" \
-    --user-data "file://${ud_win_path}" \
+    --user-data "$ud_b64" \
     --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${PROJECT_TAG}-${svc_name}},{Key=Project,Value=${PROJECT_TAG}}]" \
     --query "Instances[0].InstanceId" --output text
 }
