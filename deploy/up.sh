@@ -121,43 +121,25 @@ DB_HOST=$(aws rds describe-db-instances \
   --db-instance-identifier "$DB_INSTANCE_ID" \
   --query "DBInstances[0].Endpoint.Address" --output text)
 
+# Отримуємо актуальний AMI Amazon Linux 2023 для us-east-1
+AMI_ID=$(aws ec2 describe-images \
+  --region "$REGION" \
+  --owners amazon \
+  --filters "Name=name,Values=al2023-ami-2023*-x86_64" "Name=state,Values=available" \
+  --query "sort_by(Images, &CreationDate)[-1].ImageId" --output text)
+
 # Створюємо окремі бази даних для кожного сервісу (shop, warehouse, bank)
 ensure_service_databases() {
-  local helper_ud_file
+  local helper_ud_file helper_ud_win_path
   helper_ud_file=$(mktemp)
   TMP_FILES+=("$helper_ud_file")
+  helper_ud_win_path=$(cygpath -w "$helper_ud_file" 2>/dev/null || printf '%s' "$helper_ud_file")
 
   cat <<EOF > "$helper_ud_file"
 #!/bin/bash
 set -euxo pipefail
 dnf install -y postgresql16 python3-pip
 pip3 install --break-system-packages psycopg2-binary
-
-python3 - <<'PY'
-import os
-import psycopg2
-from psycopg2 import sql
-from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
-
-conn = psycopg2.connect(
-    host=os.environ["TARGET_DB_HOST"],
-    port=5432,
-    dbname=os.environ["TARGET_ADMIN_DB"],
-    user=os.environ["TARGET_DB_USER"],
-    password=os.environ["TARGET_DB_PASSWORD"],
-    connect_timeout=15,
-)
-conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
-cur = conn.cursor()
-
-for db_name in ("shop", "warehouse", "bank"):
-    cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (db_name,))
-    if not cur.fetchone():
-        cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
-
-cur.close()
-conn.close()
-PY
 EOF
 
   local helper_id
@@ -168,14 +150,14 @@ EOF
     --iam-instance-profile Name=LabInstanceProfile \
     --security-group-ids "$SG_RDS" \
     --subnet-id "${SUBNET_IDS[0]}" \
-    --user-data "file://$helper_ud_file" \
+    --user-data "file://${helper_ud_win_path}" \
     --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${PROJECT_TAG}-db-init},{Key=Project,Value=${PROJECT_TAG}}]" \
     --query "Instances[0].InstanceId" --output text)
 
   aws ec2 wait instance-running --region "$REGION" --instance-ids "$helper_id"
   sleep 10
 
-  local cmd_id status out err
+  local cmd_id
   cmd_id=$(aws ssm send-command \
     --region "$REGION" \
     --instance-ids "$helper_id" \
@@ -199,13 +181,6 @@ EOF
   aws ec2 wait instance-terminated --region "$REGION" --instance-ids "$helper_id"
 }
 
-# Отримуємо актуальний AMI Amazon Linux 2023 для us-east-1
-AMI_ID=$(aws ec2 describe-images \
-  --region "$REGION" \
-  --owners amazon \
-  --filters "Name=name,Values=al2023-ami-2023*-x86_64" "Name=state,Values=available" \
-  --query "sort_by(Images, &CreationDate)[-1].ImageId" --output text)
-
 echo "Створюємо окремі БД (shop, warehouse, bank) у RDS..."
 ensure_service_databases
 
@@ -216,9 +191,10 @@ launch_service_ec2() {
   local sg_id="$3"
   local extra_env="$4"
 
-  local ud_file
+  local ud_file ud_win_path
   ud_file=$(mktemp)
   TMP_FILES+=("$ud_file")
+  ud_win_path=$(cygpath -w "$ud_file" 2>/dev/null || printf '%s' "$ud_file")
 
   cat <<EOF > "$ud_file"
 #!/bin/bash
@@ -260,7 +236,7 @@ EOF
     --iam-instance-profile Name=LabInstanceProfile \
     --security-group-ids "$sg_id" \
     --subnet-id "${SUBNET_IDS[0]}" \
-    --user-data "file://$ud_file" \
+    --user-data "file://${ud_win_path}" \
     --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${PROJECT_TAG}-${svc_name}},{Key=Project,Value=${PROJECT_TAG}}]" \
     --query "Instances[0].InstanceId" --output text
 }
