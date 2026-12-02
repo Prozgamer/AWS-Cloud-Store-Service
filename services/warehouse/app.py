@@ -4,6 +4,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 import psycopg2
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
+import time
 
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.getenv("DB_PORT", "5432"))
@@ -93,7 +94,6 @@ def reserve_item(req: ReserveRequest):
           row = cur.fetchone()
           if not row or row[0] < req.qty:
             raise HTTPException(status_code=409, detail="out_of_stock")
-          import time
 
           time.sleep(0.2)
           cur.execute(
