@@ -41,11 +41,11 @@ def init_db():
       with conn.cursor() as cur:
         cur.execute("""
                     CREATE TABLE IF NOT EXISTS stock (
-                        product_id VARCHAR(32) PRIMARY KEY,
-                        name TEXT NOT NULL,
-                        price INT NOT NULL,
-                        qty INT NOT NULL CHECK (qty >= 0)
-                    );
+                    product_id VARCHAR(32) PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    price INT NOT NULL,
+                    qty INT NOT NULL
+                  );
                 """)
         cur.execute(
             """
