@@ -129,30 +129,20 @@ AMI_ID=$(aws ec2 describe-images \
   --query "sort_by(Images, &CreationDate)[-1].ImageId" --output text)
 
 # Створюємо окремі бази даних для кожного сервісу (shop, warehouse, bank)
+# Створюємо окремі бази даних для кожного сервісу (shop, warehouse, bank)
 ensure_service_databases() {
   local helper_ud_file helper_ud_win_path
   helper_ud_file=$(mktemp)
   TMP_FILES+=("$helper_ud_file")
   helper_ud_win_path=$(cygpath -w "$helper_ud_file" 2>/dev/null || printf '%s' "$helper_ud_file")
 
-  cat <<'EOF' > "$helper_ud_file"
+  cat <<EOF > "$helper_ud_file"
 #!/bin/bash
 set -euxo pipefail
-
-if ! rpm -q pgdg-redhat-repo >/dev/null 2>&1; then
-  dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm >/dev/null 2>&1 || true
-fi
-dnf -qy module disable postgresql >/dev/null 2>&1 || true
-if ! dnf install -y postgresql18 python3-psycopg2 >/dev/null 2>&1; then
-  dnf install -y python3-psycopg2
-  if command -v docker >/dev/null 2>&1 || dnf install -y docker >/dev/null 2>&1; then
-    systemctl enable --now docker >/dev/null 2>&1 || true
-    docker pull postgres:18-alpine >/dev/null 2>&1 || true
-  fi
-fi
+dnf install -y postgresql16 python3-psycopg2
 EOF
-local ud_b64
-ud_b64=$(base64 -w0 "$helper_ud_file" 2>/dev/null || base64 "$helper_ud_file" | tr -d '\r\n')
+  local ud_b64
+  ud_b64=$(base64 -w0 "$helper_ud_file" 2>/dev/null || base64 "$helper_ud_file" | tr -d '\r\n')
 
   local helper_id
   helper_id=$(aws ec2 run-instances \
@@ -187,7 +177,7 @@ ud_b64=$(base64 -w0 "$helper_ud_file" 2>/dev/null || base64 "$helper_ud_file" | 
       --instance-ids "$helper_id" \
       --document-name "AWS-RunShellScript" \
       --parameters "commands=[
-        \"dnf install -y python3 python3-pip >/dev/null 2>&1 || true\",
+        \"dnf install -y postgresql16 python3 python3-pip >/dev/null 2>&1 || true\",
         \"TARGET_DB_HOST='${DB_HOST}' TARGET_ADMIN_DB='${DB_ADMIN_NAME}' TARGET_DB_USER='${DB_USER}' TARGET_DB_PASSWORD='${DB_PASSWORD}' python3 -c \\\"import os, psycopg2; from psycopg2 import sql; from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT; conn=psycopg2.connect(host=os.environ['TARGET_DB_HOST'], port=5432, dbname=os.environ['TARGET_ADMIN_DB'], user=os.environ['TARGET_DB_USER'], password=os.environ['TARGET_DB_PASSWORD']); conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT); cur=conn.cursor(); [ (cur.execute('SELECT 1 FROM pg_database WHERE datname=%s', (d,)), cur.fetchone() or cur.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(d)))) for d in ('shop','warehouse','bank') ]; cur.close(); conn.close(); print('DATABASES_READY')\\\"\"
       ]" \
       --query "Command.CommandId" --output text || true)
