@@ -4,7 +4,7 @@ import json
 import os
 import uuid
 import boto3
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import psycopg2
@@ -36,7 +36,6 @@ def _connect(dbname: str):
 
 
 def init_db():
-  # Створюємо базу shop за потреби
   sys_conn = _connect("postgres")
   sys_conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
   with sys_conn.cursor() as cur:
@@ -45,7 +44,6 @@ def init_db():
       cur.execute(f'CREATE DATABASE "{DB_NAME}"')
   sys_conn.close()
 
-  # Створюємо таблицю замовлень
   conn = _connect(DB_NAME)
   try:
     with conn:
@@ -80,6 +78,18 @@ class CreateOrderRequest(BaseModel):
   qty: int = Field(default=1, gt=0)
 
 
+@app.post("/admin/warehouse-mode")
+def set_warehouse_mode(mode: str = Query(..., pattern="^(naive|atomic)$")):
+  try:
+    resp = requests.post(
+        f"{WAREHOUSE_URL}/mode", params={"mode": mode}, timeout=5
+    )
+    resp.raise_for_status()
+    return resp.json()
+  except requests.RequestException:
+    return JSONResponse(status_code=503, content={"error": "service_unavailable"})
+
+
 def _save_order(
     order_id: str, user: str, product: str, qty: int, amount: int, status: str
 ):
@@ -100,7 +110,6 @@ def _save_order(
 
 
 def _upload_receipt(receipt: dict):
-  # Зберігаємо чек підтвердженого замовлення в S3 за ключем receipts/<order_id>.json
   key = f"receipts/{receipt['order_id']}.json"
   s3_client.put_object(
       Bucket=S3_BUCKET,
@@ -114,7 +123,6 @@ def _upload_receipt(receipt: dict):
 def create_order(req: CreateOrderRequest):
   order_id = str(uuid.uuid4())
 
-  # 1. Отримуємо актуальну ціну товару та резервуємо товар на Складі
   try:
     stock_resp = requests.get(f"{WAREHOUSE_URL}/stock", timeout=5)
     stock_resp.raise_for_status()
@@ -139,7 +147,6 @@ def create_order(req: CreateOrderRequest):
   if res_resp.status_code >= 500:
     return JSONResponse(status_code=503, content={"error": "service_unavailable"})
 
-  # 2. Списуємо кошти в Банку
   try:
     chg_resp = requests.post(
         f"{BANK_URL}/charge",
@@ -147,7 +154,6 @@ def create_order(req: CreateOrderRequest):
         timeout=5,
     )
   except requests.RequestException:
-    # Якщо Банк недоступний — повертаємо товар на Склад
     try:
       requests.post(
           f"{WAREHOUSE_URL}/release",
@@ -159,7 +165,6 @@ def create_order(req: CreateOrderRequest):
     return JSONResponse(status_code=503, content={"error": "service_unavailable"})
 
   if chg_resp.status_code == 402:
-    # Грошей не вистачає — повертаємо зарезервований товар на Склад
     try:
       requests.post(
           f"{WAREHOUSE_URL}/release",
@@ -184,7 +189,6 @@ def create_order(req: CreateOrderRequest):
       pass
     return JSONResponse(status_code=503, content={"error": "service_unavailable"})
 
-  # 3. Фіксуємо замовлення зі статусом CONFIRMED та записуємо чек у S3
   _save_order(
       order_id, req.user, req.product, req.qty, total_amount, "CONFIRMED"
   )

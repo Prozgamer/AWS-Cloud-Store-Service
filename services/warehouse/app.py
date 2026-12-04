@@ -1,10 +1,10 @@
-import os
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+import os
+import time
+from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 import psycopg2
 from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
-import time
 
 DB_HOST = os.environ["DB_HOST"]
 DB_PORT = int(os.getenv("DB_PORT", "5432"))
@@ -12,23 +12,21 @@ DB_USER = os.environ["DB_USER"]
 DB_PASSWORD = os.environ["DB_PASSWORD"]
 DB_NAME = os.getenv("DB_NAME", "warehouse")
 
-# Додаємо можливість вмикати «наївний» режим (SELECT + пауза + UPDATE) для сценарію 1.2
-NAIVE_MODE = os.getenv("NAIVE_MODE", "0") == "1"
+# Стартовий режим з env, але можна перемикати на льоту через POST /mode
+CURRENT_NAIVE_MODE = os.getenv("NAIVE_MODE", "0") == "1"
 
 
 def _connect(dbname: str):
-  conn = psycopg2.connect(
+  return psycopg2.connect(
       host=DB_HOST,
       port=DB_PORT,
       user=DB_USER,
       password=DB_PASSWORD,
       dbname=dbname,
   )
-  return conn
 
 
 def init_db():
-  # Підключаємося до службової бази postgres, щоб створити базу сервісу за потреби
   sys_conn = _connect("postgres")
   sys_conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
   with sys_conn.cursor() as cur:
@@ -37,7 +35,6 @@ def init_db():
       cur.execute(f'CREATE DATABASE "{DB_NAME}"')
   sys_conn.close()
 
-  # Створюємо таблицю залишків та заповнюємо початкові дані
   conn = _connect(DB_NAME)
   try:
     with conn:
@@ -80,14 +77,20 @@ class ReleaseRequest(BaseModel):
   qty: int = Field(gt=0)
 
 
+@app.post("/mode")
+def set_mode(mode: str = Query(..., pattern="^(naive|atomic)$")):
+  global CURRENT_NAIVE_MODE
+  CURRENT_NAIVE_MODE = mode == "naive"
+  return {"mode": "naive" if CURRENT_NAIVE_MODE else "atomic"}
+
+
 @app.post("/reserve")
 def reserve_item(req: ReserveRequest):
   conn = _connect(DB_NAME)
   try:
     with conn:
       with conn.cursor() as cur:
-        if NAIVE_MODE:
-          # Наївний варіант (check-then-act) для демонстрації перепродажу в сценарії 1.2
+        if CURRENT_NAIVE_MODE:
           cur.execute(
               "SELECT qty FROM stock WHERE product_id = %s", (req.product,)
           )
@@ -103,7 +106,6 @@ def reserve_item(req: ReserveRequest):
           updated = cur.fetchone()
           return {"status": "reserved", "remaining_qty": updated[0]}
 
-        # Атомарна перевірка та списання в одному SQL-запиті (захист від гонок)
         cur.execute(
             """
             UPDATE stock
@@ -123,7 +125,6 @@ def reserve_item(req: ReserveRequest):
 
 @app.post("/release")
 def release_item(req: ReleaseRequest):
-  # Повертаємо зарезервований товар, якщо оплата не пройшла
   conn = _connect(DB_NAME)
   try:
     with conn:
@@ -162,7 +163,6 @@ def get_stock():
 
 @app.post("/reset")
 def reset_stock():
-  # Повертаємо склад до початкового стану: p1 — 10 шт. по 1000 грн
   conn = _connect(DB_NAME)
   try:
     with conn:
