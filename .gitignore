@@ -8,5 +8,6 @@ secret
 .env
 .env.*
 !.env.secret.example
+.naive_12.json
 *.pem
 terraform.tfstate*
