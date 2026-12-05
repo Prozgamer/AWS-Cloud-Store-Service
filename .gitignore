@@ -11,3 +11,4 @@ secret
 .naive_12.json
 *.pem
 terraform.tfstate*
+backups/
